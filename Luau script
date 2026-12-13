@@ -1,0 +1,536 @@
+local Players = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
+local MarketplaceService = game:GetService("MarketplaceService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+
+local SaveService = require(script.Parent.Services.SaveService)
+local PlayerData = require(script.Parent.Services.PlayerData)
+local InventoryService = require(script.Parent.Services.InventoryService)
+local PartyService = require(script.Parent.Services.PartyService)
+local LeaderboardService = require(script.Parent.Services.LeaderboardService)
+local Catalog=require(ReplicatedStorage:WaitForChild("PartyBoardCatalog"))
+local PartyConfig = require(ReplicatedStorage.Shared.PartyConfig)
+local WorldConfig = require(ReplicatedStorage.Shared.WorldConfig)
+local GameConfig = require(ReplicatedStorage.Shared.GameConfig)
+
+local PartyRemote = ReplicatedStorage.Remotes.PartyFolder.PartyRemote
+local pendingSlotDeletions = {}
+local DELETE_COUNTDOWN_SECONDS = 10
+local DELETE_EXPIRY_SECONDS = DELETE_COUNTDOWN_SECONDS + 30
+local deletionVersions = {}
+local requestStates = {}
+
+local function invalidateSlotDeletion(player)
+	deletionVersions[player] = (deletionVersions[player] or 0) + 1
+	pendingSlotDeletions[player] = nil
+end
+
+local function activeProfile(player)
+	local profile = PlayerData.GetProfile(player)
+	return player.Parent == Players and profile and profile:IsActive() and profile or nil
+end
+
+local function validInteger(value, minimum, maximum)
+	return typeof(value) == "number" and value == value
+		and value >= minimum and value <= maximum and value % 1 == 0
+end
+
+local function validGuid(value)
+	return typeof(value) == "string" and #value == 36
+		and value:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") ~= nil
+end
+
+local payloadless = { GetInventory = true, GetPartyList = true, GetWorldSlots = true, LeaveParty = true, StartParty = true, QuickPlay = true }
+local QUICK_START_SECONDS = 25
+local slotActions = { BeginDeleteWorldSlot = true, CancelDeleteWorldSlot = true,
+	CommitDeleteWorldSlot = true, BuyWorldSlot = true, CreateParty = true }
+local resultActions = { CreateParty = "CreatePartyResult", JoinParty = "JoinPartyResult", QuickPlay = "JoinPartyResult",
+	LeaveParty = "LeavePartyResult", KickPlayer = "KickPlayerResult", StartParty = "StartPartyResult" }
+
+local function validRequest(action, data)
+	if action=="EquipInventory" or action=="BuyInventory" then
+		return (data.Category=="Characters" or data.Category=="Dice") and typeof(data.ItemId)=="string" and #data.ItemId>0 and #data.ItemId<=64
+	end
+	if not payloadless[action] and not slotActions[action] and action ~= "JoinParty" and action ~= "KickPlayer" then
+		return false
+	end
+	if slotActions[action] and (not validInteger(data.WorldSlotId, 1, 9007199254740991)
+		or not PartyConfig.WorldSlots[data.WorldSlotId]) then
+		return false
+	end
+	if action == "CreateParty" then
+		return validInteger(data.MaxPlayers, PartyConfig.MinPlayers, PartyConfig.MaxPlayers)
+			and (data.FriendsOnly == nil or typeof(data.FriendsOnly) == "boolean")
+			and (data.MapId==nil or (typeof(data.MapId)=="string" and Catalog.IsAvailable(data.MapId)))
+			and (data.TurnCount==nil or (typeof(data.TurnCount)=="number" and table.find(PartyConfig.TurnOptions,data.TurnCount)~=nil))
+	elseif action == "JoinParty" then
+		return typeof(data.PartyId) == "string" and #data.PartyId == 42
+			and data.PartyId:sub(1, 6) == "Party_" and validGuid(data.PartyId:sub(7))
+	elseif action == "KickPlayer" then
+		-- Studio test players may have negative IDs; live requests require positive IDs.
+		return validInteger(data.TargetUserId, RunService:IsStudio() and -9007199254740991 or 1, 9007199254740991)
+			and data.TargetUserId ~= 0
+	elseif action == "CancelDeleteWorldSlot" or action == "CommitDeleteWorldSlot" then
+		return validGuid(data.Token)
+	end
+	return true
+end
+
+local function rejectBusy(player, action, data)
+	local message = "Please wait a moment and try again."
+	if action=="GetInventory" or action=="EquipInventory" or action=="BuyInventory" then
+		PartyRemote:FireClient(player,"InventoryState",{Success=false,Message=message})
+	elseif resultActions[action] then
+		PartyRemote:FireClient(player, resultActions[action], false, message)
+	elseif action == "BeginDeleteWorldSlot" or action == "CommitDeleteWorldSlot" then
+		PartyRemote:FireClient(player, "DeleteWorldSlotResult", false, data.WorldSlotId, message)
+	elseif action == "BuyWorldSlot" then
+		PartyRemote:FireClient(player, "WorldSlotPurchaseResult", false, data.WorldSlotId, message)
+	end
+end
+
+local function takeRequest(player, action)
+	local now = os.clock()
+	local state = requestStates[player]
+	if not state then
+		state = { Buckets = {}, Flights = {}, LastBusy = -math.huge }
+		requestStates[player] = state
+	end
+	-- Cancellation and leaving have their own budget and never share a flight
+	-- with friendship lookups, data loading, purchases, or a starting party.
+	local recovery = action == "CancelDeleteWorldSlot" or action == "LeaveParty"
+	local lane = recovery and "Recovery" or "Normal"
+	local capacity, rate = recovery and 8 or 12, 4
+	local bucket = state.Buckets[lane] or { Tokens = capacity, At = now }
+	state.Buckets[lane] = bucket
+	bucket.Tokens = math.min(capacity, bucket.Tokens + (now - bucket.At) * rate)
+	bucket.At = now
+	local flight = (action == "CreateParty" or action == "JoinParty" or action == "QuickPlay") and "Membership" or action
+	local cooldown = action == "BuyWorldSlot" and 2 or 0.2
+	local last = state.Buckets[action]
+	if bucket.Tokens < 1 then
+		return nil, state
+	end
+	bucket.Tokens -= 1
+	if state.Flights[flight] or (last and now - last < cooldown) then
+		return nil, state
+	end
+	state.Buckets[action] = now
+	state.Flights[flight] = true
+	return flight, state
+end
+
+SaveService:Init()
+LeaderboardService:Init()
+
+local function buildWorldSlotState(player, saveData)
+	local slots = {}
+
+	for slotId, slotConfig in pairs(PartyConfig.WorldSlots) do
+		local unlocked = slotId == 1
+			or (saveData ~= nil and PlayerData.IsWorldSlotUnlocked(player, slotId) == true)
+
+		if not unlocked and saveData and slotConfig.ProductId then
+			local ok, ownsPass = pcall(function()
+				return MarketplaceService:UserOwnsGamePassAsync(player.UserId, slotConfig.ProductId)
+			end)
+
+			if ok and ownsPass then
+				unlocked = PlayerData.UnlockWorldSlot(player, slotId)
+			end
+		end
+
+		local slot = saveData and saveData.WorldSlots and saveData.WorldSlots[slotId]
+		local completed, total, progress = WorldConfig.GetProgress(slot and slot.Levels)
+		slots[slotId] = {
+			Unlocked = unlocked,
+			Name = slotConfig.Name or WorldConfig.GetSlotName(slotId),
+			Completed = completed,
+			Total = total,
+			Progress = progress,
+		}
+	end
+
+	return slots
+end
+
+local function sendWorldSlotState(player, saveData)
+	-- Never turn a temporary loading failure into a fake 0% save on the client.
+	if not saveData then
+		PartyRemote:FireClient(player, "WorldSlotsUnavailable")
+		return false
+	end
+	PartyRemote:FireClient(player, "WorldSlotsUpdated", buildWorldSlotState(player, saveData))
+	return true
+end
+
+local function beginWorldSlotDeletion(player, slotId)
+	local version = deletionVersions[player] or 0
+	local saveData = SaveService:WaitForData(player, 10)
+	local profile = activeProfile(player)
+	if not profile or version ~= (deletionVersions[player] or 0) or not saveData or not PartyConfig.WorldSlots[slotId] or not PlayerData.IsWorldSlotUnlocked(player, slotId) then
+		PartyRemote:FireClient(player, "DeleteWorldSlotResult", false, slotId, "That save slot cannot be deleted.")
+		return
+	end
+
+	if PartyService:GetPlayerParty(player) or player:GetAttribute("PartyTransferPending") then
+		PartyRemote:FireClient(player, "DeleteWorldSlotResult", false, slotId, "Leave your party before deleting a save.")
+		return
+	end
+
+	local request = {
+		SlotId = slotId,
+		Token = HttpService:GenerateGUID(false),
+		ReadyAt = os.clock() + DELETE_COUNTDOWN_SECONDS,
+		ExpiresAt = os.clock() + DELETE_EXPIRY_SECONDS,
+		Profile = profile,
+		Version = version,
+	}
+	pendingSlotDeletions[player] = request
+	PartyRemote:FireClient(player, "DeleteWorldSlotCountdownStarted", slotId, DELETE_COUNTDOWN_SECONDS, request.Token)
+
+	-- Expire abandoned requests, but never delete from a timer alone. A matching
+	-- one-time commit is required after the countdown, so Decline cannot race it.
+	task.delay(DELETE_EXPIRY_SECONDS, function()
+		if pendingSlotDeletions[player] == request then
+			pendingSlotDeletions[player] = nil
+		end
+	end)
+end
+
+local function updatePartyLists()
+	for _, player in ipairs(Players:GetPlayers()) do
+		PartyRemote:FireClient(player, "PartyListUpdated", PartyService:GetJoinableParties(player))
+	end
+end
+
+local function updatePartyMembers(partyData)
+	if typeof(partyData) ~= "table" then
+		return
+	end
+
+	for _, memberData in ipairs(partyData.Players) do
+		local member = Players:GetPlayerByUserId(memberData.UserId)
+
+		if member then
+			PartyRemote:FireClient(member, "PartyUpdated", partyData)
+		end
+	end
+end
+
+local function handleDisbandedMembers(memberUserIds, formerHostUserId)
+	if typeof(memberUserIds) ~= "table" then
+		return
+	end
+
+	local members = {}
+	for _, userId in ipairs(memberUserIds) do
+		local member = Players:GetPlayerByUserId(tonumber(userId))
+		if member then
+			PartyRemote:FireClient(member, "PartyDisbanded")
+			table.insert(members, member)
+		end
+	end
+
+	-- Members stay in this place after their party disbands.
+end
+
+local function handleRequest(player, action, data)
+	if action=="GetInventory" then
+		SaveService:WaitForData(player,10)
+		PartyRemote:FireClient(player,"InventoryState",InventoryService.GetState(player))
+		return
+	elseif action=="BuyInventory" then
+		PartyRemote:FireClient(player,"InventoryState",InventoryService.Buy(player,data.ItemId))
+		return
+	elseif action=="EquipInventory" then
+		PartyRemote:FireClient(player,"InventoryState",InventoryService.Equip(player,data.Category,data.ItemId))
+		return
+	end
+
+	if action == "GetPartyList" then
+		PartyRemote:FireClient(player, "PartyListUpdated", PartyService:GetJoinableParties(player))
+
+	elseif action == "GetWorldSlots" then
+		local saveData = SaveService:WaitForData(player, 10)
+		sendWorldSlotState(player, saveData)
+
+	elseif action == "BeginDeleteWorldSlot" then
+		local slotId = tonumber(data.WorldSlotId)
+		if not slotId then
+			PartyRemote:FireClient(player, "DeleteWorldSlotResult", false, nil, "Invalid save slot.")
+			return
+		end
+		beginWorldSlotDeletion(player, slotId)
+
+	elseif action == "CancelDeleteWorldSlot" then
+		local request = pendingSlotDeletions[player]
+		local slotId = tonumber(data.WorldSlotId)
+		local token = tostring(data.Token or "")
+		if request and request.SlotId == slotId and request.Token == token then
+			pendingSlotDeletions[player] = nil
+			PartyRemote:FireClient(player, "DeleteWorldSlotCancelled", request.SlotId)
+		end
+
+	elseif action == "CommitDeleteWorldSlot" then -- gotta delete this as we decided to remove slots from the game
+		local request = pendingSlotDeletions[player]
+		local slotId = tonumber(data.WorldSlotId)
+		local token = tostring(data.Token or "")
+		local profile = activeProfile(player)
+		local now = os.clock()
+		if not request or request.SlotId ~= slotId or request.Token ~= token
+			or now < request.ReadyAt or now >= request.ExpiresAt
+			or not profile or profile ~= request.Profile
+			or request.Version ~= (deletionVersions[player] or 0)
+			or not PlayerData.IsWorldSlotUnlocked(player, slotId)
+			or PartyService:GetPlayerParty(player) or player:GetAttribute("PartyTransferPending") then
+			PartyRemote:FireClient(player, "DeleteWorldSlotResult", false, slotId, "Deletion confirmation expired or was cancelled.")
+			return
+		end
+		pendingSlotDeletions[player] = nil
+		if not PlayerData.ResetWorldSlotProgress(player, slotId) then
+			PartyRemote:FireClient(player, "DeleteWorldSlotResult", false, slotId, "The save could not be reset.")
+			return
+		end
+		SaveService:ForceSave(player)
+		PartyRemote:FireClient(player, "DeleteWorldSlotResult", true, slotId)
+		sendWorldSlotState(player, SaveService:GetData(player))
+
+	elseif action == "BuyWorldSlot" then
+		local slotId = tonumber(data.WorldSlotId)
+		local slotConfig = slotId and PartyConfig.WorldSlots[slotId]
+
+		if not slotConfig or not slotConfig.ProductId then
+			PartyRemote:FireClient(player, "WorldSlotPurchaseResult", false, "Invalid world slot.")
+			return
+		end
+
+		if PlayerData.IsWorldSlotUnlocked(player, slotId) then
+			PartyRemote:FireClient(player, "WorldSlotPurchaseResult", true, slotId)
+			return
+		end
+
+		MarketplaceService:PromptGamePassPurchase(player, slotConfig.ProductId)
+
+	elseif action == "CreateParty" then
+		local saveData = SaveService:WaitForData(player, 10)
+
+		if not saveData or not activeProfile(player) then
+			PartyRemote:FireClient(player, "CreatePartyResult", false, "Your data is still loading.")
+			return
+		end
+
+		local maxPlayers = tonumber(data.MaxPlayers)
+		local worldSlotId = tonumber(data.WorldSlotId)
+		local friendsOnly = data.FriendsOnly == true
+
+		if not maxPlayers then
+			PartyRemote:FireClient(player, "CreatePartyResult", false, "Invalid party size.")
+			return
+		end
+
+		if not worldSlotId then
+			PartyRemote:FireClient(player, "CreatePartyResult", false, "Invalid world slot.")
+			return
+		end
+
+		local success, result = PartyService:CreateParty(
+			player,
+			maxPlayers,
+			friendsOnly,
+			worldSlotId,
+			data.TurnCount,
+			data.MapId
+		)
+
+		PartyRemote:FireClient(player, "CreatePartyResult", success, result)
+
+		if success then
+			invalidateSlotDeletion(player)
+			updatePartyMembers(result)
+			updatePartyLists()
+		end
+
+	elseif action == "QuickPlay" then
+		-- Join the fullest open public party, or open a new one that starts by itself.
+		local saveData = SaveService:WaitForData(player, 10)
+		if not saveData or not activeProfile(player) then
+			PartyRemote:FireClient(player, "JoinPartyResult", false, "Your data is still loading.")
+			return
+		end
+		local success, result
+		local open = PartyService:FindQuickParty(player)
+		if open then
+			success, result = PartyService:JoinParty(player, open.Id)
+		end
+		if not success then
+			success, result = PartyService:CreateParty(player, PartyConfig.MaxPlayers, false, 1, PartyConfig.DefaultTurns, nil)
+			if success then
+				local party = PartyService:GetPlayerParty(player)
+				party.AutoStartAt = os.time() + QUICK_START_SECONDS
+				result = PartyService:GetPartyData(player)
+			end
+		end
+		PartyRemote:FireClient(player, "JoinPartyResult", success, result)
+		if success then
+			invalidateSlotDeletion(player)
+			updatePartyMembers(result)
+			updatePartyLists()
+		end
+
+	elseif action == "JoinParty" then
+		local partyId = data.PartyId
+
+		if not partyId then
+			PartyRemote:FireClient(player, "JoinPartyResult", false, "Invalid party.")
+			return
+		end
+
+		local success, result = PartyService:JoinParty(player, partyId)
+
+		PartyRemote:FireClient(player, "JoinPartyResult", success, result)
+
+		if success then
+			invalidateSlotDeletion(player)
+			updatePartyMembers(result)
+			updatePartyLists()
+		end
+
+	elseif action == "LeaveParty" then
+		local success, result, formerMemberUserIds = PartyService:LeaveParty(player)
+
+		PartyRemote:FireClient(player, "LeavePartyResult", success, result)
+
+		if success then
+			if typeof(result) == "table" then
+				updatePartyMembers(result)
+			else
+				handleDisbandedMembers(formerMemberUserIds, player.UserId)
+			end
+
+			updatePartyLists()
+		end
+
+	elseif action == "KickPlayer" then
+		local targetUserId = tonumber(data.TargetUserId)
+
+		if not targetUserId then
+			PartyRemote:FireClient(player, "KickPlayerResult", false, "Invalid player.")
+			return
+		end
+
+		local success, result, kickedPlayer = PartyService:KickPlayer(player, targetUserId)
+
+		PartyRemote:FireClient(player, "KickPlayerResult", success, result)
+
+		if success then
+			if kickedPlayer then
+				PartyRemote:FireClient(kickedPlayer, "KickedFromParty")
+			end
+
+			if typeof(result) == "table" then
+				updatePartyMembers(result)
+			end
+
+			updatePartyLists()
+		end
+
+	elseif action == "StartParty" then
+		local party = PartyService:GetPlayerParty(player)
+		if party and party.Host == player and not party.Started then
+			for _, member in ipairs(party.Players) do invalidateSlotDeletion(member) end
+		end
+		local success, result = PartyService:StartParty(player)
+
+		PartyRemote:FireClient(player, "StartPartyResult", success, result)
+
+		if success then
+			updatePartyMembers(result)
+			updatePartyLists()
+		end
+	end
+end
+
+PartyRemote.OnServerEvent:Connect(function(player, action, data)
+	if player.Parent ~= Players or typeof(action) ~= "string" or #action > 32 then
+		return
+	end
+	-- The existing UI omits payloads for these four actions only.
+	if data == nil and payloadless[action] then
+		data = {}
+	end
+	if typeof(data) ~= "table" or not validRequest(action, data) then
+		return
+	end
+	local flight, state = takeRequest(player, action)
+	if not flight then
+		if os.clock() - state.LastBusy >= 0.5 then
+			state.LastBusy = os.clock()
+			rejectBusy(player, action, data)
+		end
+		return
+	end
+	local ok, err = xpcall(handleRequest, debug.traceback, player, action, data)
+	state.Flights[flight] = nil
+	if not ok then
+		warn("[PartyServer] Request failed:", action, err)
+	end
+end)
+
+-- Quick Play parties start on their own when the timer runs out or the party fills.
+task.spawn(function()
+	while true do
+		task.wait(1)
+		for _, party in ipairs(PartyService:GetAutoStartParties()) do
+			local host = party.Host
+			if host and host.Parent == Players and (os.time() >= party.AutoStartAt or PartyService:IsFull(party)) then
+				party.AutoStartAt = nil
+				for _, member in ipairs(party.Players) do invalidateSlotDeletion(member) end
+				local success, result = PartyService:StartParty(host)
+				PartyRemote:FireClient(host, "StartPartyResult", success, result)
+				if success then
+					updatePartyMembers(result)
+					updatePartyLists()
+				elseif not RunService:IsStudio() and not party.Started then
+					party.AutoStartAt = os.time() + 10
+				end
+			end
+		end
+	end
+end)
+
+MarketplaceService.PromptGamePassPurchaseFinished:Connect(function(player, gamePassId, wasPurchased)
+	for slotId, slotConfig in pairs(PartyConfig.WorldSlots) do
+		if slotConfig.ProductId == gamePassId then
+			if not wasPurchased then
+				PartyRemote:FireClient(player, "WorldSlotPurchaseResult", false, slotId, "Purchase cancelled.")
+				return
+			end
+
+			local unlocked = PlayerData.UnlockWorldSlot(player, slotId)
+			PartyRemote:FireClient(player, "WorldSlotPurchaseResult", unlocked, slotId)
+			if unlocked then
+				sendWorldSlotState(player, SaveService:GetData(player))
+			end
+			return
+		end
+	end
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+	pendingSlotDeletions[player] = nil
+	deletionVersions[player] = nil
+	requestStates[player] = nil
+	local success, result, formerMemberUserIds = PartyService:CleanupPlayer(player)
+	if success then
+		if typeof(result) == "table" then
+			updatePartyMembers(result)
+		else
+			handleDisbandedMembers(formerMemberUserIds, player.UserId)
+		end
+	end
+	updatePartyLists()
+end)
+
+
