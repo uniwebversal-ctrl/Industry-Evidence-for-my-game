@@ -18,7 +18,13 @@ local PartyRemote = ReplicatedStorage.Remotes.PartyFolder.PartyRemote
 local pendingSlotDeletions = {}
 local DELETE_COUNTDOWN_SECONDS = 10
 local DELETE_EXPIRY_SECONDS = DELETE_COUNTDOWN_SECONDS + 30
+-- Security: tracks the latest deletion request per player. Bumping the version
+-- invalidates any in-flight deletion countdown (e.g. when they join a party),
+-- so a stale commit token can never confirm an outdated deletion.
 local deletionVersions = {}
+
+-- Security: per-player request state for rate limiting (token buckets,
+-- in-flight action tracking, and busy-reply throttling).
 local requestStates = {}
 
 local function invalidateSlotDeletion(player)
@@ -26,16 +32,22 @@ local function invalidateSlotDeletion(player)
 	pendingSlotDeletions[player] = nil
 end
 
+-- Security: confirms the player is still connected and their data profile is
+-- active before trusting it. Prevents acting on behalf of a leaving player.
 local function activeProfile(player)
 	local profile = PlayerData.GetProfile(player)
 	return player.Parent == Players and profile and profile:IsActive() and profile or nil
 end
 
+-- Security: rejects NaN, non-numbers, out-of-range values, and non-integers
+-- before a number from the client is ever used.
 local function validInteger(value, minimum, maximum)
 	return typeof(value) == "number" and value == value
 		and value >= minimum and value <= maximum and value % 1 == 0
 end
 
+-- Security: strict 36-character canonical GUID format check. Anything
+-- malformed is rejected instead of being passed downstream.
 local function validGuid(value)
 	return typeof(value) == "string" and #value == 36
 		and value:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") ~= nil
@@ -48,23 +60,36 @@ local slotActions = { BeginDeleteWorldSlot = true, CancelDeleteWorldSlot = true,
 local resultActions = { CreateParty = "CreatePartyResult", JoinParty = "JoinPartyResult", QuickPlay = "JoinPartyResult",
 	LeaveParty = "LeavePartyResult", KickPlayer = "KickPlayerResult", StartParty = "StartPartyResult" }
 
+-- Security: validates the entire remote payload before any handler runs.
+-- Every action's fields are type-checked and bounded so exploiters can't send
+-- oversized strings, fake IDs, or out-of-config values (e.g. party sizes,
+-- turn counts, and map IDs must exist in server-side config/catalog).
 local function validRequest(action, data)
 	if action=="EquipInventory" or action=="BuyInventory" then
+		-- Category is whitelisted and ItemId is length-capped to block
+		-- junk input from reaching InventoryService.
 		return (data.Category=="Characters" or data.Category=="Dice") and typeof(data.ItemId)=="string" and #data.ItemId>0 and #data.ItemId<=64
 	end
+	-- Unknown actions are rejected outright; only the whitelisted set below
+	-- is allowed through.
 	if not payloadless[action] and not slotActions[action] and action ~= "JoinParty" and action ~= "KickPlayer" then
 		return false
 	end
+	-- Slot-scoped actions must reference a real, configured world slot ID.
 	if slotActions[action] and (not validInteger(data.WorldSlotId, 1, 9007199254740991)
 		or not PartyConfig.WorldSlots[data.WorldSlotId]) then
 		return false
 	end
 	if action == "CreateParty" then
+		-- Party size must be within config bounds; optional fields, when
+		-- present, must be the right type and exist in server-side config.
 		return validInteger(data.MaxPlayers, PartyConfig.MinPlayers, PartyConfig.MaxPlayers)
 			and (data.FriendsOnly == nil or typeof(data.FriendsOnly) == "boolean")
 			and (data.MapId==nil or (typeof(data.MapId)=="string" and Catalog.IsAvailable(data.MapId)))
 			and (data.TurnCount==nil or (typeof(data.TurnCount)=="number" and table.find(PartyConfig.TurnOptions,data.TurnCount)~=nil))
 	elseif action == "JoinParty" then
+		-- PartyId must match the exact "Party_" + canonical GUID shape so
+		-- malformed IDs never reach PartyService lookup.
 		return typeof(data.PartyId) == "string" and #data.PartyId == 42
 			and data.PartyId:sub(1, 6) == "Party_" and validGuid(data.PartyId:sub(7))
 	elseif action == "KickPlayer" then
@@ -72,6 +97,8 @@ local function validRequest(action, data)
 		return validInteger(data.TargetUserId, RunService:IsStudio() and -9007199254740991 or 1, 9007199254740991)
 			and data.TargetUserId ~= 0
 	elseif action == "CancelDeleteWorldSlot" or action == "CommitDeleteWorldSlot" then
+		-- Deletion confirmations must carry a well-formed token that the
+		-- server itself issued earlier via GenerateGUID.
 		return validGuid(data.Token)
 	end
 	return true
@@ -90,6 +117,15 @@ local function rejectBusy(player, action, data)
 	end
 end
 
+-- Security: rate limiting and duplicate-action protection. Every request
+-- must successfully "take" a slot here before its handler runs:
+--   * Token-bucket rate limit per lane (recovery actions get their own
+--     budget so a spammer can't lock players out of cancelling/leaving).
+--   * One in-flight action per "flight" group — a CreateParty/JoinParty/
+--     QuickPlay can't race itself.
+--   * Per-action cooldowns (purchases get a longer one) to stop rapid
+--     duplicate purchases or requests.
+-- Returns nil when the request should be rejected as busy/limited.
 local function takeRequest(player, action)
 	local now = os.clock()
 	local state = requestStates[player]
@@ -104,15 +140,20 @@ local function takeRequest(player, action)
 	local capacity, rate = recovery and 8 or 12, 4
 	local bucket = state.Buckets[lane] or { Tokens = capacity, At = now }
 	state.Buckets[lane] = bucket
+	-- Refill tokens based on elapsed time (monotonic clock — can't be
+	-- manipulated by clients the way os.time/tick based schemes could).
 	bucket.Tokens = math.min(capacity, bucket.Tokens + (now - bucket.At) * rate)
 	bucket.At = now
 	local flight = (action == "CreateParty" or action == "JoinParty" or action == "QuickPlay") and "Membership" or action
 	local cooldown = action == "BuyWorldSlot" and 2 or 0.2
 	local last = state.Buckets[action]
+	-- No tokens left in the bucket: rate limited.
 	if bucket.Tokens < 1 then
 		return nil, state
 	end
 	bucket.Tokens -= 1
+	-- Already handling this action (or a membership change), or fired too
+	-- soon after the last one: reject as busy.
 	if state.Flights[flight] or (last and now - last < cooldown) then
 		return nil, state
 	end
@@ -452,7 +493,15 @@ local function handleRequest(player, action, data)
 	end
 end
 
+-- Security: the single entry gate for all client requests. Nothing from the
+-- client is trusted until it passes this gauntlet:
+--   1. The player is still connected, and the action is a short string.
+--   2. The payload exists and passes full server-side validation.
+--   3. The request passes rate limiting / duplicate-action checks.
+--   4. The handler runs inside xpcall so a malicious or unexpected payload
+--      can never crash the server script.
 PartyRemote.OnServerEvent:Connect(function(player, action, data)
+	-- Reject disconnected players and malformed/oversized action names.
 	if player.Parent ~= Players or typeof(action) ~= "string" or #action > 32 then
 		return
 	end
@@ -460,17 +509,22 @@ PartyRemote.OnServerEvent:Connect(function(player, action, data)
 	if data == nil and payloadless[action] then
 		data = {}
 	end
+	-- Drop anything that isn't a table or fails validation — silently, so
+	-- exploiters get no feedback about what the server accepts.
 	if typeof(data) ~= "table" or not validRequest(action, data) then
 		return
 	end
 	local flight, state = takeRequest(player, action)
 	if not flight then
+		-- Throttle the busy replies themselves so a spammer can't be used
+		-- to flood the client with FireClient traffic.
 		if os.clock() - state.LastBusy >= 0.5 then
 			state.LastBusy = os.clock()
 			rejectBusy(player, action, data)
 		end
 		return
 	end
+	-- Run the handler defensively: an error is logged, not fatal.
 	local ok, err = xpcall(handleRequest, debug.traceback, player, action, data)
 	state.Flights[flight] = nil
 	if not ok then
